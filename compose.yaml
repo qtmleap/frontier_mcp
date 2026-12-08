@@ -10,6 +10,12 @@ services:
     ports:
       - "127.0.0.1:${MODEL_MCP_PORT:-8876}:8876"
     read_only: true
+    # generate_image returns images inline, so no volume is needed. To also keep copies on the host,
+    # set MODEL_MCP_IMAGES_DIR=/data/images in .env and uncomment the images volume. To allow
+    # { "path": ... } references, mount a directory read-only and set MODEL_MCP_MOUNTED_ROOTS=/workspace.
+    # volumes:
+    #   - unified-model-mcp-images:/data/images
+    #   - ./reference-images:/workspace:ro
     init: true
     restart: unless-stopped
     healthcheck:
@@ -17,3 +23,5 @@ services:
       interval: 10s
       timeout: 3s
       retries: 3
+# volumes:
+#   unified-model-mcp-images:

@@ -29,6 +29,35 @@ Rialto を使う場合、接続する行の API キーには **Rialto が発行�
 - `model_start` は `provider`、公式の `model`、`prompt`、UUID の `requestId` を受け取り、`jobId` をすぐに返します。`instructions` と `maxOutputTokens` は任意です。
 - `model_get` は `jobId` を受け取り、状態または回答を返します。任意の `waitMs` で最大20秒待てます。
 
-通信が途中で切れた場合は、同じ引数と `requestId` で再開できます。ジョブは終了後1時間、メモリ内に保持されます。サーバー再起動後は保持されません。入力テキストは上流へ送られます。この MCP はテキスト生成用で、作業ツリーへのアクセスやコマンド実行は提供しません。
+- `generate_image` は画像を生成します（後述）。
+
+通信が途中で切れた場合は、同じ引数と `requestId` で再開できます。ジョブは終了後1時間、メモリ内に保持されます。サーバー再起動後は保持されません。入力テキストは上流へ送られます。コマンド実行は提供しません。
+
+## 画像生成（`generate_image`）
+
+旧 codex-mcp の `generate_image` と同じツール名・引数（`prompt`、任意の `reference_images`）で、既定は OpenAI です。追加の任意引数は `provider`（`codex` または `gemini`）と `model` です。Claude には画像生成ルートはなく、`provider` に指定できません。失敗時に別プロバイダやモデルへ振り替えることはありません。
+
+| provider | SDK 呼び出し | 既定モデル | 上書き / 許可リスト |
+| --- | --- | --- | --- |
+| `codex`（既定） | OpenAI `images.generate`、参照画像ありは `images.edit`（`output_format: png`） | `gpt-image-2` | `CODEX_IMAGE_MODEL` / `CODEX_IMAGE_MODELS` |
+| `gemini` | Gemini `models.generateContent`（`responseModalities: TEXT, IMAGE`） | なし（設定必須） | `GEMINI_IMAGE_MODEL` / `GEMINI_IMAGE_MODELS` |
+
+API キーとベース URL は上の表の `CODEX_*` / `GEMINI_*` をそのまま使います（既定は公式 URL）。そのプロバイダが `*_ENABLED=true` でなければ `provider_disabled` になります。`*_MODELS`（テキスト用）は画像モデルには適用されません。`*_IMAGE_MODELS` を設定すると、そのモデルだけを `model` に指定できます。
+
+**結果**は MCP の画像コンテンツ（base64）としてインラインで返るため、MCP クライアントが別マシンでもそのまま受け取れます。あわせて `structuredContent` に `provider`・`model`・`mimeType` を返します。OpenAI の結果は常に PNG です。Gemini はモデルが返した PNG / JPEG / WebP をそのまま返します（`mimeType` で判別）。`MODEL_MCP_IMAGES_DIR` を設定するとサーバー側にも保存し、`structuredContent.path` を返します。このパスは **MCP サーバーのホスト上** のパスです。stdio では既定で `~/.local/share/unified-model-mcp/images` に保存します。保存に失敗しても画像は返し、`saveError` を付けます。
+
+**参照画像**は最大16枚、合計 8 MiB の PNG / JPEG / WebP で、順序を保って送ります。`{"mime_type":"image/png","data":"<パディング付き base64>"}` はどのマシンからでも使えます。旧形式の `{"path":"art/pose.png"}` はサーバーホスト上のファイルを読むため、次の範囲に限定します。
+
+- 相対パスは `MODEL_MCP_WORKSPACE`（既定はカレントディレクトリ）から解決し、シンボリックリンクを解決した実体が `MODEL_MCP_MOUNTED_ROOTS`（カンマ区切り）内の通常ファイルである必要があります。範囲外は `reference_path_not_allowed` です。
+- **HTTP では既定で `path` 参照は無効です。** リモートの呼び出し元にサーバーの任意ファイルを読ませないためです。使う場合は `MODEL_MCP_MOUNTED_ROOTS` を明示します。
+- stdio では `MODEL_MCP_MOUNTED_ROOTS` 未設定時、`MODEL_MCP_WORKSPACE` のみが許可されます。
+
+HTTP のリクエスト本文は通常 2 MiB までで、参照画像付きの `generate_image` 呼び出しだけ約 11.2 MiB まで受け付けます。画像生成は同期呼び出しで、上流の待ち時間は最大180秒です。
+
+Docker では既定で保存せず、インラインで返します。保存や `path` 参照を使う場合は `compose.yaml` のコメントにあるボリュームを有効にし、`.env` に `MODEL_MCP_IMAGES_DIR=/data/images` や `MODEL_MCP_MOUNTED_ROOTS=/workspace` を設定します。パスはコンテナ内のパスです。
+
+## stdio
+
+ローカルの MCP クライアントから子プロセスとして使う場合は `bun --no-env-file server.ts --transport stdio` を起動し、環境変数で同じ設定を渡します。stdio では `MODEL_MCP_TOKEN` は使いません。引数なしの起動は従来どおり HTTP です。
 
 検証は `bun run typecheck && bun test`。

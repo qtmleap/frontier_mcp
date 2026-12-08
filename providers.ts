@@ -51,17 +51,17 @@ export function readProviders(env: Record<string, string | undefined>): Provider
 
 const timeout = (generating: boolean) => generating ? 600_000 : 10_000
 
-export function createGateway(providers: Providers, fetcher: Fetcher = fetch) {
+/** Official SDK clients bound to one provider's configured root. Every request stays under that root. */
+export function createClients(providers: Providers, fetcher: Fetcher = fetch) {
   function required(provider: Provider) {
     const cfg = providers[provider]
     if (!cfg) throw new UpstreamError('provider_disabled')
     return cfg
   }
-
-  function clients(provider: Provider, generating: boolean) {
+  function clients(provider: Provider, timeoutMs: number, signal?: AbortSignal) {
     const cfg = required(provider)
     const versionless = new URL('../', cfg.root).href.replace(/\/$/, '')
-    const deadline = AbortSignal.timeout(timeout(generating))
+    const deadline = signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal]) : AbortSignal.timeout(timeoutMs)
     const safeFetch: Fetcher = (input, init) => {
       const url = new URL(input instanceof Request ? input.url : input)
       if (url.origin !== cfg.root.origin || !url.pathname.startsWith(cfg.root.pathname))
@@ -69,16 +69,23 @@ export function createGateway(providers: Providers, fetcher: Fetcher = fetch) {
       const signal = init?.signal ? AbortSignal.any([deadline, init.signal]) : deadline
       return fetcher(input, { ...init, signal, redirect: 'error' })
     }
-    const options = { apiKey: cfg.apiKey, timeout: timeout(generating), fetch: safeFetch, maxRetries: 0, logLevel: 'off' as const }
+    const options = { apiKey: cfg.apiKey, timeout: timeoutMs, fetch: safeFetch, maxRetries: 0, logLevel: 'off' as const }
     return {
       claude: () => new Anthropic({ ...options, baseURL: versionless, authToken: null }),
       codex: () => new OpenAI({ ...options, baseURL: cfg.root.href.replace(/\/$/, ''), organization: null, project: null }),
       gemini: () => new GoogleGenAI({ apiKey: cfg.apiKey, vertexai: false, httpOptions: {
-        baseUrl: versionless, apiVersion: 'v1beta', timeout: timeout(generating), fetch: safeFetch,
+        baseUrl: versionless, apiVersion: 'v1beta', timeout: timeoutMs, fetch: safeFetch,
         retryOptions: { attempts: 1 },
       } }),
     }
   }
+  return { required, clients }
+}
+
+export function createGateway(providers: Providers, fetcher: Fetcher = fetch) {
+  const sdkClients = createClients(providers, fetcher)
+  const required = sdkClients.required
+  const clients = (provider: Provider, generating: boolean) => sdkClients.clients(provider, timeout(generating))
 
   async function list(provider: Provider) {
     const config = required(provider)
