@@ -1,0 +1,19 @@
+services:
+  unified-model-mcp:
+    build:
+      context: .
+    env_file:
+      - ${MODEL_MCP_ENV_FILE:-.env}
+    environment:
+      MODEL_MCP_HOST: 0.0.0.0
+      MODEL_MCP_PORT: "8876"
+    ports:
+      - "127.0.0.1:${MODEL_MCP_PORT:-8876}:8876"
+    read_only: true
+    init: true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "bun", "--no-env-file", "-e", "process.exit((await fetch('http://127.0.0.1:8876/health')).ok ? 0 : 1)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
