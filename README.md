@@ -7,7 +7,14 @@ Claude・Codex（OpenAI）・Gemini を、1つの Streamable HTTP MCP にまと�
 このディレクトリで `cp .env.example .env && chmod 600 .env` を実行し、`MODEL_MCP_TOKEN` に `openssl rand -hex 32` で生成した値を設定します。使いたいプロバイダだけ `*_ENABLED=true` にし、対応する API キーを設定してください。
 
 - Docker の場合は `docker compose up -d --build --wait`。
+- 公開イメージを使う場合は `docker compose -f compose.yaml -f compose.ghcr.yaml pull`、続けて `docker compose -f compose.yaml -f compose.ghcr.yaml up -d --wait`。
 - Bun の場合は `bun install --frozen-lockfile`、続けて `bun --env-file=.env run start`。
+
+### 公開イメージ
+
+`master` への push（または `master` での手動実行）で、テスト通過後に `ghcr.io/qtmleap/frontier_mcp` を linux/amd64・linux/arm64（Apple Silicon 含む）向けに公開します。タグは `latest` と、コミットごとに固定の `sha-<完全なコミット SHA>` です。単体なら `docker pull ghcr.io/qtmleap/frontier_mcp:latest` で取得できます。
+
+`compose.ghcr.yaml` は `compose.yaml` の `build` だけを公開イメージに差し替えるので、`.env`・ポート・ヘルスチェック設定はそのまま使えます。特定コミットに固定するには `.env` かシェルで `MODEL_MCP_IMAGE_TAG=sha-<SHA>` を指定します。ローカルビルド（`docker compose up -d --build --wait`）は従来どおり使えます。
 
 既定 URL は `http://127.0.0.1:8876/mcp`。T3 Code の MCP サーバー設定にはこの URL と `Authorization: Bearer <MODEL_MCP_TOKEN>` を登録します。上流サービスのキーは MCP クライアントへ渡しません。別マシンから使う場合は、信頼できる HTTPS リバースプロキシか SSH ポート転送を使います。
 

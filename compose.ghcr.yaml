@@ -1,0 +1,8 @@
+# Use the published image instead of building locally:
+#   docker compose -f compose.yaml -f compose.ghcr.yaml pull
+#   docker compose -f compose.yaml -f compose.ghcr.yaml up -d --wait
+# Pin a build with MODEL_MCP_IMAGE_TAG=sha-<full commit SHA>.
+services:
+  unified-model-mcp:
+    build: !reset null
+    image: ghcr.io/qtmleap/frontier_mcp:${MODEL_MCP_IMAGE_TAG:-latest}
