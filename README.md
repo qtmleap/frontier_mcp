@@ -40,6 +40,20 @@ Rialto を使う場合、接続する行の API キーには **Rialto が発行�
 
 通信が途中で切れた場合は、同じ引数と `requestId` で再開できます。ジョブは終了後1時間、メモリ内に保持されます。サーバー再起動後は保持されません。入力テキストは上流へ送られます。コマンド実行は提供しません。
 
+## 画像レビューと長時間の処理
+
+[送信コマンドの手順](UPLOAD.md)に従い、画像のある端末で `node frontier-upload.mjs a.png b.png` を実行します。返された `images` を `model_start` に渡します。Claude、Codex、Gemini で画像対応モデルを指定してください。画像は指定順で各 SDK の画像入力として送信します。
+
+- `image_upload` は `mime_type` と Base64 の `data` を受け取り、`imageId` と `expiresAt` を返します。PNG・JPEG・WebP を1件ずつ登録し、1ジョブに最大16枚、合計8 MiBまで指定できます。
+- 保管先はプロセスのメモリです。全体で256枚、64 MiBまでです。同じ認証トークンの利用者間でIDを共有できます。1時間後または再起動で失効し、`image_delete` に `imageId` を渡すと早期削除できます。実行中の処理や送信済みのデータには影響しません。
+- 上流のストリームはサーバーが最大10分間受信します。`model_get` は終了後にまとめて返します。終端前の切断は失敗、出力上限による終了は `result.truncated` と `result.finishReason` で確認できます。
+- 出力指定は16〜65536トークン、既定16384です。`CLAUDE_OUTPUT_LIMITS`、`CODEX_OUTPUT_LIMITS`、`GEMINI_OUTPUT_LIMITS` のJSONでモデル別に上限を下げられます。実際の上限は上流にも依存します。
+- 同じIDでは失敗も再取得されます。明示的に再試行する場合は新しい `requestId` と失敗したIDを指す `retryOf` を渡し、他の入力を維持してください。再試行には料金が発生する場合があります。
+
+### 任意のRialto専用トンネル
+
+Docker Desktop / OrbStack のホストで `127.0.0.1:18877` から信頼するRialtoにSSH転送済みの場合だけ、Composeの末尾に `-f compose.tunnel.yaml` を追加します。3社の接続先がすべてこの転送先に変わるため、Rialto専用のキーを設定してください。トンネル停止時の外部URLへの自動切り替えはありません。
+
 ## 画像生成（`generate_image`）
 
 旧 codex-mcp の `generate_image` と同じツール名・引数（`prompt`、任意の `reference_images`）で、既定は OpenAI です。追加の任意引数は `provider`（`codex` または `gemini`）と `model` です。Claude には画像生成ルートはなく、`provider` に指定できません。失敗時に別プロバイダやモデルへ振り替えることはありません。
@@ -59,7 +73,7 @@ API キーとベース URL は上の表の `CODEX_*` / `GEMINI_*` をそのま�
 - **HTTP では既定で `path` 参照は無効です。** リモートの呼び出し元にサーバーの任意ファイルを読ませないためです。使う場合は `MODEL_MCP_MOUNTED_ROOTS` を明示します。
 - stdio では `MODEL_MCP_MOUNTED_ROOTS` 未設定時、`MODEL_MCP_WORKSPACE` のみが許可されます。
 
-HTTP のリクエスト本文は通常 2 MiB までで、参照画像付きの `generate_image` 呼び出しだけ約 11.2 MiB まで受け付けます。画像生成は同期呼び出しで、上流の待ち時間は最大180秒です。
+HTTP のリクエスト本文は通常 2 MiB までで、`image_upload` と参照画像付きの `generate_image` 呼び出しだけ約 11.2 MiB まで受け付けます。画像生成は同期呼び出しで、上流の待ち時間は最大180秒です。
 
 Docker では既定で保存せず、インラインで返します。保存や `path` 参照を使う場合は `compose.yaml` のコメントにあるボリュームを有効にし、`.env` に `MODEL_MCP_IMAGES_DIR=/data/images` や `MODEL_MCP_MOUNTED_ROOTS=/workspace` を設定します。パスはコンテナ内のパスです。
 

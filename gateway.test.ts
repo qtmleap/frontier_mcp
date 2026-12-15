@@ -4,9 +4,20 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { createGateway, readProviders, publicError } from './providers'
 import { startUnifiedServer } from './server'
 
-const response = (text = 'ok') => Response.json({
+const sse = (...events: { type?: string; [key: string]: unknown }[]) => new Response(
+  events.map(e => (e.type ? 'event: ' + e.type + '\n' : '') + 'data: ' + JSON.stringify(e) + '\n\n').join(''),
+  { headers: { 'content-type': 'text/event-stream' } })
+const response = (text = 'ok') => sse({ type: 'response.completed', response: {
   model: 'gpt-6.2-sol', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text }] }],
-})
+} })
+const claudeEvents = [
+  { type: 'message_start', message: { model: 'claude-opus-5-5' } },
+  { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+  { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'hidden' } },
+  { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'claude ' } },
+  { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } },
+  { type: 'content_block_stop', index: 0 },
+]
 const urlOf = (url: RequestInfo | URL) => url instanceof Request ? url.url : String(url)
 
 test('official SDKs use independent URLs and exact model IDs without fallback', async () => {
@@ -19,9 +30,9 @@ test('official SDKs use independent URLs and exact model IDs without fallback', 
     calls.push({ url: target, headers: new Headers(opts?.headers), body: JSON.parse(String(opts?.body)) })
     expect(opts?.redirect).toBe('error')
     if (target.includes('gateway.example')) return Response.json({ error: { message: 'private-body' } }, { status: 402 })
-    if (target.includes('google.example')) return Response.json({ modelVersion: 'gemini-4-carbon',
-      candidates: [{ content: { parts: [{ thought: true, text: 'hidden' }, { text: 'google ok' }] } }] })
-    return Response.json({ model: 'claude-opus-5-5', content: [{ type: 'text', text: 'claude ok' }] })
+    if (target.includes('google.example')) return sse({ modelVersion: 'gemini-4-carbon',
+      candidates: [{ finishReason: 'STOP', content: { parts: [{ thought: true, text: 'hidden' }, { text: 'google ok' }] } }] })
+    return sse(...claudeEvents, { type: 'message_delta', delta: { stop_reason: 'end_turn' } }, { type: 'message_stop' })
   })
   const base = { prompt: 'hello', maxOutputTokens: 50 }
   expect(await g.generate({ ...base, provider: 'claude', model: 'claude-opus-5-5' }))
@@ -32,7 +43,7 @@ test('official SDKs use independent URLs and exact model IDs without fallback', 
     .toMatchObject({ text: 'google ok', reportedModel: 'gemini-4-carbon' })
   expect(calls.map(x => x.url)).toEqual([
     'https://api.anthropic.com/v1/messages', 'https://gateway.example/team/v1/responses',
-    'https://google.example/relay/v1beta/models/gemini-4-carbon:generateContent',
+    'https://google.example/relay/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse',
   ])
   expect(calls[0]?.headers.get('authorization') ?? calls[0]?.headers.get('x-api-key'))
     .toMatch(/^(?:Bearer )?anthropic-test$/)
@@ -105,5 +116,52 @@ test('MCP authenticates and exposes retrievable, retry-safe model jobs', async (
   } finally {
     await client.close()
     await server.stop(true)
+  }
+})
+
+const allProviders = readProviders({
+  CLAUDE_ENABLED: 'true', ANTHROPIC_API_KEY: 'test', CODEX_ENABLED: 'true', OPENAI_API_KEY: 'test',
+  GEMINI_ENABLED: 'true', GEMINI_API_KEY: 'test',
+})
+const review = { prompt: 'compare', model: 'example', maxOutputTokens: 16 }
+const images = [{ type: 'image/png' as const, bytes: Buffer.from('A') }, { type: 'image/jpeg' as const, bytes: Buffer.from('B') }]
+
+test('native ordered image parts, streamed text and output truncation for all three SDKs', async () => {
+  for (const provider of ['claude', 'codex', 'gemini'] as const) {
+    let body: any
+    const g = createGateway(allProviders, async (_url, opts) => {
+      body = JSON.parse(String(opts?.body))
+      if (provider === 'claude')
+        return sse(...claudeEvents, { type: 'message_delta', delta: { stop_reason: 'max_tokens' } }, { type: 'message_stop' })
+      if (provider === 'codex')
+        return sse({ type: 'response.output_text.delta', delta: 'codex ' }, { type: 'response.output_text.delta', delta: 'ok' },
+          { type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } } })
+      return sse({ candidates: [{ content: { parts: [{ text: 'gemini ' }] } }] },
+        { candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: [{ text: 'ok' }] } }] })
+    })
+    const result = await g.generate({ ...review, provider }, images)
+    expect(result).toMatchObject({ text: provider + ' ok', truncated: true })
+    if (provider !== 'gemini') expect(body.stream).toBe(true)
+    if (provider === 'claude') expect(body.messages[0].content).toEqual([
+      ...images.map(i => ({ type: 'image', source: { type: 'base64', media_type: i.type, data: i.bytes.toString('base64') } })),
+      { type: 'text', text: review.prompt },
+    ])
+    if (provider === 'codex') expect(body.input[0].content).toEqual([
+      ...images.map(i => ({ type: 'input_image', detail: 'auto', image_url: 'data:' + i.type + ';base64,' + i.bytes.toString('base64') })),
+      { type: 'input_text', text: review.prompt },
+    ])
+    if (provider === 'gemini') expect(body.contents[0].parts).toEqual([
+      ...images.map(i => ({ inlineData: { mimeType: i.type, data: i.bytes.toString('base64') } })),
+      { text: review.prompt },
+    ])
+  }
+})
+
+test('partial text without a terminal event is never a successful answer', async () => {
+  for (const provider of ['claude', 'codex', 'gemini'] as const) {
+    const g = createGateway(allProviders, async () => provider === 'claude' ? sse(...claudeEvents)
+      : provider === 'codex' ? sse({ type: 'response.output_text.delta', delta: 'partial' })
+      : sse({ candidates: [{ content: { parts: [{ text: 'partial' }] } }] }))
+    await expect(g.generate({ ...review, provider })).rejects.toMatchObject({ code: 'upstream_stream_interrupted' })
   }
 })

@@ -1,3 +1,4 @@
+import { ReviewImages } from './review'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
@@ -5,7 +6,7 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { z } from 'zod'
 import { createGateway, modelId, providerIds, publicError, readProviders, UpstreamError,
   type Answer, type Fetcher, type Generation, type Providers } from './providers'
-import { createImageService, imageProviderIds, imageRequestLimit, readImageOptions, referenceImage,
+import { createImageService, imageProviderIds, imageRequestLimit, readImageOptions, referenceImage, loadReferences,
   type ImageOptions } from './image'
 
 const tokenFormat = /^[A-Za-z0-9._~-]{32,256}$/
@@ -23,6 +24,7 @@ type Snapshot = { jobId: string; provider: Generation['provider']; model: string
 function createUnifiedCore({ providers, fetcher, imageOptions }: {
   providers: Providers; fetcher?: Fetcher; imageOptions: ImageOptions
 }) {
+  const uploads = new ReviewImages()
   const gateway = createGateway(providers, fetcher)
   const images = createImageService({ providers, options: imageOptions, fetcher })
   const jobs = new Map<string, { hash: string; snapshot: Snapshot; done: Promise<void>; expires: number }>()
@@ -30,7 +32,7 @@ function createUnifiedCore({ providers, fetcher, imageOptions }: {
   const sweep = () => {
     for (const [id, job] of jobs) if (Date.now() >= job.expires) jobs.delete(id)
   }
-  function start(requestId: string, generation: Generation): Snapshot {
+  function start(requestId: string, generation: Generation, retryOf?: string): Snapshot {
     sweep()
     const hash = createHash('sha256').update(JSON.stringify(generation)).digest('hex')
     const existing = jobs.get(requestId)
@@ -38,15 +40,21 @@ function createUnifiedCore({ providers, fetcher, imageOptions }: {
       if (existing.hash !== hash) throw new UpstreamError('request_id_conflict')
       return existing.snapshot
     }
+    if (retryOf) {
+      const previous = jobs.get(retryOf)
+      if (!previous || previous.snapshot.state !== 'failed' || previous.hash !== hash)
+        throw new UpstreamError('retry_requires_matching_failed_job')
+    }
     if (!providers[generation.provider]) throw new UpstreamError('provider_disabled')
     if (providers[generation.provider]?.models?.includes(generation.model) === false) throw new UpstreamError('model_not_enabled')
     if (active >= 8 || jobs.size >= 256) throw new UpstreamError('job_capacity_reached')
+    const inputs = uploads.resolve(generation.images)
     const identity = { jobId: requestId, provider: generation.provider, model: generation.model }
     const job = { hash, snapshot: { ...identity, state: 'running' } as Snapshot,
       done: Promise.resolve(), expires: Infinity }
     jobs.set(requestId, job)
     active++
-    job.done = gateway.generate(generation).then(
+    job.done = gateway.generate(generation, inputs).then(
       (result) => { job.snapshot = { ...identity, state: 'completed', result } },
       (error: unknown) => { job.snapshot = { ...identity, state: 'failed', error: publicError(error) } },
     ).finally(() => {
@@ -82,14 +90,35 @@ function createUnifiedCore({ providers, fetcher, imageOptions }: {
     mcp.registerTool('model_list', {
       description: 'List enabled providers and their official model IDs. A configured allowlist is returned without querying the provider.',
     }, async () => results(await gateway.models()))
+    mcp.registerTool('image_upload', {
+      description: 'Temporarily store one PNG, JPEG or WebP (8 MiB max) for model_start. Prefer frontier-upload.mjs for local files. Never put base64 in prompts. IDs expire after one hour.',
+      inputSchema: referenceImage.options[1].shape,
+    }, async input => {
+      try {
+        const [image] = await loadReferences([input], imageOptions)
+        return results(uploads.put(image))
+      } catch (e) { return fail(e) }
+    })
+    mcp.registerTool('image_delete', {
+      description: 'Forget an uploaded review image. Does not cancel jobs that already started.',
+      inputSchema: { imageId: z.uuid() },
+    }, ({ imageId }) => results({ deleted: uploads.delete(imageId) }))
     mcp.registerTool('model_start', {
-      description: 'Start a text generation job using the selected provider and exact model ID. Reuse the requestId with identical inputs to recover from a lost response. Never substitutes a different provider or model.',
-      inputSchema: { requestId: z.uuid(), provider: z.enum(providerIds), model: modelId,
+      description: 'Start a text or image review job using the selected provider and exact model ID. Reuse the requestId with identical inputs to recover from a lost response. Use a new UUID to retry a failed job. Check result.truncated on completion. Never substitutes a different provider or model.',
+      inputSchema: { requestId: z.uuid(),
+        retryOf: z.uuid().optional().describe('For a deliberate retry use a fresh requestId and the failed job ID here. Inputs must match.'),
+        provider: z.enum(providerIds), model: modelId,
         prompt: z.string().max(500_000).refine(v => !!v.trim(), 'Prompt cannot be blank'),
         instructions: z.string().max(50_000).optional(),
-        maxOutputTokens: z.number().int().min(16).max(32768).default(4096) },
-    }, ({ requestId, provider, model, prompt, instructions, maxOutputTokens }) => {
-      try { return results(start(requestId, { provider, model, prompt, instructions, maxOutputTokens })) }
+        images: z.array(z.strictObject({ imageId: z.uuid() })).min(1).max(16).optional()
+          .describe('Ordered image_upload IDs for a vision-capable model, up to 8 MiB combined.'),
+        maxOutputTokens: z.number().int().min(16).max(65536).optional() },
+    }, ({ requestId, retryOf, provider, model, prompt, instructions, images, maxOutputTokens }) => {
+      const limits = providers[provider]?.outputLimits
+      const limit = limits && Object.hasOwn(limits, model) ? limits[model] : 65536
+      if (maxOutputTokens !== undefined && maxOutputTokens > limit) return fail(new UpstreamError('model_output_limit_exceeded'))
+      try { return results(start(requestId, { provider, model, prompt, instructions, images,
+        maxOutputTokens: maxOutputTokens ?? Math.min(16384, limit) }, retryOf)) }
       catch (e) { return fail(e) }
     })
     mcp.registerTool('model_get', {
@@ -124,10 +153,12 @@ function createUnifiedCore({ providers, fetcher, imageOptions }: {
   return { createMcp }
 }
 
-/** True for a single JSON-RPC tools/call of generate_image that carries reference images. */
+/** True for a single JSON-RPC tools/call that carries image data. */
 const isImageUpload = (body: unknown) => {
   const msg = body as { method?: unknown; params?: { name?: unknown; arguments?: { reference_images?: unknown } } } | null
-  return !!msg && !Array.isArray(msg) && msg.method === 'tools/call' && msg.params?.name === 'generate_image' &&
+  if (!msg || Array.isArray(msg) || msg.method !== 'tools/call') return false
+  if (msg.params?.name === 'image_upload') return true
+  return msg.params?.name === 'generate_image' &&
     Array.isArray(msg.params.arguments?.reference_images) && msg.params.arguments.reference_images.length > 0
 }
 
@@ -152,7 +183,7 @@ export function startUnifiedServer({ port, token, providers, hostname = '127.0.0
         return new Response(null, { status: 401, headers: { 'WWW-Authenticate': 'Bearer' } })
       if (req.method !== 'POST') return new Response(null, { status: 405, headers: { Allow: 'POST' } })
 
-      // Only generate_image calls with reference images may exceed the normal body limit.
+      // Only image uploads and generation with reference images may exceed the normal body limit.
       let parsedBody: unknown
       const length = Number(req.headers.get('content-length') ?? NaN)
       if (!(length <= normalBodyLimit)) {

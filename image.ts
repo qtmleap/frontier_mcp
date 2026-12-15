@@ -9,10 +9,10 @@ import { createClients, modelId, UpstreamError, type Fetcher, type Providers } f
 
 export const imageProviderIds = ['codex', 'gemini'] as const
 export type ImageProvider = typeof imageProviderIds[number]
-type ImageType = 'image/png' | 'image/jpeg' | 'image/webp'
+export type ImageType = 'image/png' | 'image/jpeg' | 'image/webp'
 
 const pngSignature = Buffer.from('89504e470d0a1a0a', 'hex')
-const maxReferenceBytes = 8 * 1024 * 1024
+export const maxReferenceBytes = 8 * 1024 * 1024
 const maxEncodedLength = 4 * Math.ceil(maxReferenceBytes / 3)
 /** Largest accepted HTTP body: base64 references plus room for the JSON-RPC envelope and prompt. */
 export const imageRequestLimit = maxEncodedLength + 512 * 1024
@@ -99,7 +99,7 @@ async function readReferencePath(path: string, options: ImageOptions, remaining:
   }
 }
 
-async function loadReferences(references: ReferenceImage[], options: ImageOptions) {
+export async function loadReferences(references: ReferenceImage[], options: ImageOptions) {
   let remaining = maxReferenceBytes
   const loaded: Array<{ bytes: Buffer; type: ImageType }> = []
   for (const input of references) {

@@ -1,0 +1,15 @@
+# Optional SSH tunnel on the Docker host, listening on 127.0.0.1:18877.
+services:
+  unified-model-mcp:
+    environment:
+      CLAUDE_BASE_URL: http://127.0.0.1:18877
+      CODEX_BASE_URL: http://127.0.0.1:18877/v1
+      GEMINI_BASE_URL: http://127.0.0.1:18877
+  rialto-tunnel:
+    image: alpine/socat@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed
+    network_mode: service:unified-model-mcp
+    user: "65534:65534"
+    read_only: true
+    cap_drop: [ALL]
+    restart: unless-stopped
+    command: ["TCP4-LISTEN:18877,bind=127.0.0.1,reuseaddr,fork", "TCP4:host.docker.internal:18877"]
